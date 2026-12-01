@@ -239,6 +239,42 @@ mark{background:#fef08a;border-radius:3px;padding:0 2px;font-style:normal}
   </div>
 </div>
 
+<!-- PANTALLA: correcciones de la toma aplicada (docs/correcciones-inventario.md; bandera CORRECCIONES) -->
+<div id="screen-correcciones" class="screen">
+  <div class="hdr" id="corr-hdr">
+    <button class="hdr-back" onclick="salirCorrecciones()">←</button>
+    <div style="flex:1;min-width:0">
+      <h1>Correcciones</h1>
+      <div id="corr-plazo" style="font-size:12px;opacity:.9"></div>
+    </div>
+  </div>
+  <div class="content" style="padding-bottom:40px">
+    <div id="corr-aviso"></div>
+    <div class="form-group">
+      <label for="corr-operario">Tu nombre</label>
+      <input type="text" id="corr-operario" placeholder="Quién corrige" onchange="guardarOperarioCorr(this.value)">
+    </div>
+    <div id="corr-lista"></div>
+  </div>
+</div>
+
+<!-- MODAL: respuesta de un renglón de la ronda -->
+<div id="modal-corr" class="modal-overlay">
+  <div class="modal-box">
+    <button class="modal-close" onclick="cerrarModalCorr()">✕</button>
+    <div class="modal-title" id="corr-m-titulo"></div>
+    <div id="corr-m-sub" style="font-size:13px;color:#666;margin:-8px 0 14px"></div>
+    <div id="corr-m-ficha"></div>
+    <div class="form-group">
+      <label for="corr-m-causa">¿Qué pasó?</label>
+      <select id="corr-m-causa" onchange="pintarCamposCorr()"></select>
+    </div>
+    <div id="corr-m-campos"></div>
+    <div id="corr-m-error" class="alert alert-error" style="display:none"></div>
+    <button class="btn btn-primary" id="corr-m-guardar" onclick="guardarCorreccion()">Guardar</button>
+  </div>
+</div>
+
 <!-- MODAL: ítem no catalogado -->
 <div id="modal-manual" class="modal-overlay">
   <div class="modal-box">
@@ -599,6 +635,7 @@ function go(id) {
   if (id === 'overview') { renderOverview(); startPoll(); } else stopPoll();
   if (id === 'generate') renderValidation();
   if (id === 'session')  { document.getElementById('session-hdr').style.background = CFG?.color || '#667eea'; }
+  if (id === 'correcciones') renderCorrecciones(); else pararCuentaAtras();
 }
 
 // ── Worker sync ────────────────────────────────────────────────────────────
@@ -1162,6 +1199,9 @@ function renderAreaWelcome() {
   sub.textContent = `${CFG.titulo} · ${totalItems} artículos · ${ZONAS.length} zona${ZONAS.length!==1?'s':''}`;
 
   let html = `<button class="btn btn-gray" style="margin-bottom:12px" onclick="ALMACEN=null;go('welcome')">← Cambiar almacén</button>`;
+  // La entrada a Correcciones la llena cargarRondaEntrada() cuando el Worker responde
+  html += `<div id="ronda-entrada"></div>`;
+  cargarRondaEntrada();
 
   if (!T) {
     html += `<div class="alert alert-warn"><div class="alert-title">${ic('triangle-alert',15)} Plantilla no configurada</div>Contacta al administrador para subir la plantilla de este almacén. Puedes contar, pero no podrás generar el Excel para Xetux.</div>
@@ -2127,20 +2167,28 @@ function updateManualesBadge() {
   if (badge) badge.textContent = n;
 }
 
+// La foto de la cámara, reducida a 800 px y en JPEG como data URL. La usan los artículos
+// no catalogados (man-foto) y las correcciones con reconteo (corr-m-foto).
+function reducirFoto(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const MAX = 800;
+      const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width * scale; canvas.height = img.height * scale;
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL('image/jpeg', 0.75));
+    };
+    img.onerror = reject;
+    img.src = URL.createObjectURL(file);
+  });
+}
+
 async function previewFoto(inp) {
   if (!inp.files[0]) return;
-  const file = inp.files[0];
-  const img  = new Image();
-  img.onload = () => {
-    const MAX = 800;
-    const scale = Math.min(1, MAX / Math.max(img.width, img.height));
-    const canvas = document.createElement('canvas');
-    canvas.width = img.width * scale; canvas.height = img.height * scale;
-    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-    _manFotoB64 = canvas.toDataURL('image/jpeg', 0.75);
-    document.getElementById('man-foto-preview').innerHTML = `<img src="${_manFotoB64}" style="max-width:100%;border-radius:8px;margin-top:4px">`;
-  };
-  img.src = URL.createObjectURL(file);
+  _manFotoB64 = await reducirFoto(inp.files[0]);
+  document.getElementById('man-foto-preview').innerHTML = `<img src="${_manFotoB64}" style="max-width:100%;border-radius:8px;margin-top:4px">`;
 }
 
 function saveManual() {
@@ -2492,6 +2540,407 @@ async function downloadReceiptPdf(receipt, automatic = false) {
 }
 
 // ── Bootstrap ──────────────────────────────────────────────────────────────
+
+// ── Correcciones de la toma aplicada (docs/correcciones-inventario.md) ─────
+// Después de aplicar la toma en Xetux, el almacén contesta en la app los renglones
+// con diferencia antes del plazo (23:59:59 del día siguiente, lo pone el Worker).
+// La app recibe sólo artículo, unidad y "Falta"/"Sobra": nunca el esperado, la
+// cantidad de la diferencia ni el importe. El plazo lo aplica el servidor; el reloj
+// del teléfono sólo pinta la cuenta atrás.
+// Bandera apagada por omisión: sólo con ?correcciones=1 en la URL.
+const CORRECCIONES = new URLSearchParams(location.search).get('correcciones') === '1';
+
+const CAUSAS_CORR = [
+  { id: 'reconte',       texto: 'Reconté',                       pide: ['cantidad', 'foto'] },
+  { id: 'otro_codigo',   texto: 'Es otro código',                pide: ['articulo', 'cantidad'] },
+  { id: 'se_fue',        texto: 'Se fue a otro almacén',         pide: ['almacen', 'cantidad'] },
+  { id: 'vino',          texto: 'Vino de otro almacén',          pide: ['almacen', 'cantidad'] },
+  { id: 'merma',         texto: 'Merma',                         pide: ['cantidad', 'nota'] },
+  { id: 'produccion',    texto: 'Producción',                    pide: ['cantidad', 'nota'] },
+  { id: 'procesamiento', texto: 'Procesamiento',                 pide: ['cantidad', 'nota'] },
+  { id: 'consumo',       texto: 'Consumo',                       pide: ['cantidad', 'nota'] },
+  { id: 'receta',        texto: 'La receta está mal',            pide: ['receta', 'nota'] },
+  { id: 'falta_receta',  texto: 'Falta una receta',              pide: ['receta_nueva'] },
+  { id: 'no_se_cuenta',  texto: 'No se cuenta en este almacén',  pide: ['nota'] },
+  { id: 'no_se',         texto: 'No sé',                         pide: [] },
+];
+const CAUSAS_TRASPASO_CORR = [
+  { id: 'confirma',    texto: 'Sí',  pide: [] },
+  { id: 'no_confirma', texto: 'No',  pide: ['nota'] },
+];
+
+let _ronda = null;          // respuesta de GET /inv/ronda: { ronda, renglones, respuestas, ahora }
+let _rondaDesfase = 0;      // reloj del servidor − reloj del teléfono, en ms
+let _corrRenglon = null;    // renglón abierto en el modal
+let _corrTimer = null;
+let _corrFoto = null;       // data URL de la foto del reconteo (mismo reductor que man-foto)
+
+const tituloAlmacenCorr = k => AREA_CONFIG[k]?.titulo || k;
+
+async function fetchRonda() {
+  try {
+    const r = await fetch(WORKER_URL + '/inv/ronda?almacen=' + encodeURIComponent(ALMACEN));
+    if (!r.ok) return null;
+    const d = await r.json();
+    if (!d.ok || !d.found) return null;
+    _rondaDesfase = Date.parse(d.ahora) - Date.now();
+    return d;
+  } catch (e) { return null; }
+}
+
+function restanteCorr() {
+  return Date.parse(_ronda.ronda.cierra) - (Date.now() + _rondaDesfase);
+}
+
+function textoRestante(ms) {
+  if (ms <= 0) return 'plazo vencido';
+  const min = Math.floor(ms / 60000);
+  const h = Math.floor(min / 60);
+  return h ? `vence en ${h} h ${min % 60} min` : `vence en ${min} min`;
+}
+
+async function cargarRondaEntrada() {
+  if (!CORRECCIONES || !ALMACEN) return;
+  const alm = ALMACEN;
+  const d = await fetchRonda();
+  if (ALMACEN !== alm) return;
+  _ronda = d;
+  const cont = document.getElementById('ronda-entrada');
+  if (!cont || !d || d.ronda.vencida || restanteCorr() <= 0) return;
+  const total = d.renglones.length;
+  const contestados = d.renglones.filter(r => d.respuestas[r.id]).length;
+  cont.innerHTML = `<div class="card" style="border-left:4px solid #b45309;cursor:pointer" onclick="go('correcciones')">
+    <div style="font-weight:700">${ic('pencil',15)} Correcciones · ${esc(textoRestante(restanteCorr()))}</div>
+    <div style="font-size:13px;color:#888;margin-top:2px">Toma ${esc(d.ronda.toma)} · ${contestados} de ${total} contestados</div>
+  </div>`;
+}
+
+function guardarOperarioCorr(v) { localStorage.setItem('inv_operario_corr', (v || '').trim()); }
+
+function pararCuentaAtras() { if (_corrTimer) { clearInterval(_corrTimer); _corrTimer = null; } }
+
+function pintarPlazo() {
+  if (!_ronda) return;
+  const ms = restanteCorr();
+  document.getElementById('corr-plazo').textContent = `Toma ${_ronda.ronda.toma} · ${textoRestante(ms)}`;
+  if (ms <= 0 && !_ronda.ronda.vencida) { _ronda.ronda.vencida = true; pintarListaCorr(); }
+}
+
+function salirCorrecciones() {
+  pararCuentaAtras();
+  selectArea(ALMACEN);
+}
+
+async function renderCorrecciones() {
+  document.getElementById('corr-hdr').style.background = CFG?.color || '#667eea';
+  document.getElementById('corr-operario').value = localStorage.getItem('inv_operario_corr') || S?.operario || '';
+  document.getElementById('corr-lista').innerHTML = '<div style="color:#888;font-size:13px">Cargando…</div>';
+  _ronda = await fetchRonda();
+  if (!_ronda) {
+    document.getElementById('corr-lista').innerHTML = '<div class="alert alert-info">Este almacén no tiene correcciones abiertas.</div>';
+    return;
+  }
+  pintarPlazo();
+  pararCuentaAtras();
+  _corrTimer = setInterval(pintarPlazo, 30000);
+  pintarListaCorr();
+}
+
+function vencidaCorr() { return !_ronda || _ronda.ronda.vencida || restanteCorr() <= 0; }
+
+function resumenRespuesta(r, renglon) {
+  if (!r) return '';
+  const causas = renglon.tipo === 'traspaso' ? CAUSAS_TRASPASO_CORR : CAUSAS_CORR;
+  let t = causas.find(c => c.id === r.causa)?.texto || r.causa;
+  if (r.receta) t += ` · ${[...(renglon.ficha?.recetas || []), ...(renglon.ficha?.eventos || [])].find(f => f.producto === r.receta)?.nombre || r.receta}`;
+  if (r.cantidad != null) t += ` · ${fmtNum(r.cantidad)} ${r.presentacion || renglon.unidad}`;
+  if (r.otroCodigo) t += ` · ${_templateItemsByCod[r.otroCodigo]?.art || r.otroCodigo}`;
+  if (r.otroAlmacen) t += ` · ${tituloAlmacenCorr(r.otroAlmacen)}`;
+  if (r.conFoto) t += ' · con foto';
+  return t;
+}
+
+function preguntaRenglon(x) {
+  if (x.tipo === 'traspaso') {
+    const de = tituloAlmacenCorr(x.traspaso?.de);
+    const n = `${fmtNum(Number(x.traspaso?.cantidad) || 0)} ${x.unidad}`;
+    return x.sentido === 'entrada'
+      ? `${de} dice que te mandó ${n}: ¿lo recibiste?`
+      : `${de} dice que le mandaste ${n}: ¿lo mandaste?`;
+  }
+  if (x.cruce) return `En ${tituloAlmacenCorr(x.cruce.almacen)} ${x.cruce.sentido === 'sobra' ? 'sobra' : 'falta'} este mismo artículo`;
+  return '';
+}
+
+function pintarListaCorr() {
+  const venc = vencidaCorr();
+  document.getElementById('corr-aviso').innerHTML = venc
+    ? `<div class="alert alert-warn"><div class="alert-title">${ic('lock',15)} El plazo venció</div>Las respuestas quedaron como estaban; ya no se pueden cambiar.</div>`
+    : `<div class="alert alert-info">Contesta cada artículo antes del plazo. Puedes cambiar tu respuesta hasta que venza.</div>`;
+  const filas = _ronda.renglones.map(x => {
+    const r = _ronda.respuestas[x.id];
+    const etiqueta = x.tipo === 'traspaso' ? 'Traspaso' : (x.sentido === 'falta' ? 'Falta' : 'Sobra');
+    const colorEt = x.tipo === 'traspaso' ? '#0369a1' : (x.sentido === 'falta' ? '#b91c1c' : '#166534');
+    const pregunta = preguntaRenglon(x);
+    return `<div class="zone-card${r ? ' done' : ''}${venc ? ' locked' : ''}" style="border-left-color:${colorEt}" ${venc ? '' : `onclick="abrirModalCorr(${x.id})"`}>
+      <div class="zone-info">
+        <div class="zone-name">${esc(x.nombre || x.codigo)}</div>
+        <div class="zone-meta">${esc(x.unidad)}${pregunta ? ' · ' + esc(pregunta) : ''}</div>
+        ${r ? `<div class="zone-meta" style="color:#166534">${ic('circle-check',13)} ${esc(resumenRespuesta(r, x))}</div>` : `<div class="zone-meta">Sin respuesta</div>`}
+      </div>
+      <div class="zone-status"><span style="font-size:12px;font-weight:800;color:${colorEt}">${etiqueta}</span></div>
+    </div>`;
+  }).join('');
+  document.getElementById('corr-lista').innerHTML = filas || '<div class="alert alert-info">No hay artículos que corregir.</div>';
+}
+
+function abrirModalCorr(id) {
+  if (vencidaCorr()) return;
+  _corrRenglon = _ronda.renglones.find(x => x.id === id);
+  if (!_corrRenglon) return;
+  const x = _corrRenglon;
+  const causas = x.tipo === 'traspaso' ? CAUSAS_TRASPASO_CORR : CAUSAS_CORR;
+  document.getElementById('corr-m-titulo').textContent = x.nombre || x.codigo;
+  document.getElementById('corr-m-sub').textContent = x.tipo === 'traspaso'
+    ? preguntaRenglon(x)
+    : `${x.sentido === 'falta' ? 'Falta' : 'Sobra'} · ${x.unidad}${x.cruce ? ' · ' + preguntaRenglon(x) : ''}`;
+  document.getElementById('corr-m-ficha').innerHTML = htmlFicha(x);
+  const previa = _ronda.respuestas[x.id];
+  // Con cruce, la respuesta sugerida es el traspaso: faltante aquí y sobrante allá.
+  const sugerida = previa?.causa || (x.cruce ? (x.sentido === 'falta' ? 'se_fue' : 'vino') : '');
+  document.getElementById('corr-m-causa').innerHTML = `<option value="" disabled ${sugerida ? '' : 'selected'}>— Elige —</option>` +
+    causas.map(c => `<option value="${c.id}" ${c.id === sugerida ? 'selected' : ''}>${esc(c.texto)}</option>`).join('');
+  pintarCamposCorr(previa);
+  document.getElementById('corr-m-error').style.display = 'none';
+  document.getElementById('modal-corr').classList.add('active');
+}
+
+// La ficha de recetas del renglón (ronda.py abrir): qué recetas vendibles lo descuentan y cuánto por porción,
+// para que el encargado revise si están al día. Sólo la receta: la app no recibe cuánto se vendió.
+const SIN_RECETA_CORR = 'No está en ninguna receta: lo que se venda de esto no se descuenta';
+
+// "Cuánto lleva en realidad": en ml o g cuando la unidad es LT o KG; la respuesta viaja con su factor.
+function unidadReceta(unidad) {
+  const u = String(unidad || '').toUpperCase();
+  if (u === 'LT' || u === 'L') return { nombre: 'ml', factor: 0.001 };
+  if (u === 'KG' || u === 'KILOGRAMO') return { nombre: 'g', factor: 0.001 };
+  return { nombre: unidad || 'unidad', factor: 1 };
+}
+
+// En un evento la cantidad es por evento y va en la unidad del artículo (10 LT, no 10,000 ml).
+function esEventoCorr(x, producto) {
+  return !!producto && (x.ficha?.eventos || []).some(r => r.producto === producto);
+}
+
+function unidadLleva(x, producto) {
+  return esEventoCorr(x, producto) ? { nombre: x.unidad || 'unidad', factor: 1 } : unidadReceta(x.unidad);
+}
+
+function etiquetaLleva(x, producto) {
+  return `Cuánto lleva en realidad ${esEventoCorr(x, producto) ? 'en ese evento' : 'por porción'} (${unidadLleva(x, producto).nombre})`;
+}
+
+function pintarLlevaCorr() {
+  const etq = document.getElementById('corr-m-lleva-etq');
+  if (etq && _corrRenglon) etq.textContent = etiquetaLleva(_corrRenglon, document.getElementById('corr-m-receta')?.value);
+}
+
+function cantReceta(q, unidad) {
+  const u = String(unidad || '').toUpperCase();
+  const n = Number(q) || 0;
+  if (n > 0 && n < 1 && (u === 'LT' || u === 'L')) return `${fmtNum(+(n * 1000).toFixed(1))} ml`;
+  if (n > 0 && n < 1 && (u === 'KG' || u === 'KILOGRAMO')) return `${fmtNum(+(n * 1000).toFixed(1))} g`;
+  return `${fmtNum(+n.toFixed(4))} ${unidad || ''}`;
+}
+
+// Dos bloques (cuarta vuelta): la Carta, en el orden que manda el servidor, y los Eventos vendidos entre las dos
+// tomas, plegados. Decir que un evento ocurrió y cuánto llevaba no expone el esperado: el encargado lo sirvió.
+function filasFicha(lista, unidad) {
+  return lista.map(r => `<div style="display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid rgba(47,62,30,.08)">
+      <span>${esc(r.nombre)}${r.via.length ? `<span style="color:#888"> · por ${esc(r.via.join(', '))}</span>` : ''}</span>
+      <span style="white-space:nowrap;font-weight:700">${esc(cantReceta(r.porPorcion, unidad))}</span>
+    </div>`).join('');
+}
+
+// Quinta vuelta: en la toma mensual el bloque dice "Eventos de este mes" (lo decide el servidor en la ficha).
+function tituloEventos(f) {
+  return f?.periodo === 'mes' ? 'Eventos de este mes' : 'Eventos de esta semana';
+}
+
+function htmlFicha(x) {
+  const f = x.ficha;
+  if (!f || x.tipo === 'traspaso') return '';
+  const eventos = f.eventos || [];
+  // "También lo llevan N recetas de otras áreas" se conserva como estaba (punto 5); sin carta ni eventos ya lo
+  // dice la nota del servidor
+  const otras = f.otrasAreas && (f.recetas.length || eventos.length)
+    ? `<div style="color:#888;margin-top:4px">También lo llevan ${f.otrasAreas} recetas de otras áreas.</div>` : '';
+  const carta = f.recetas.length
+    ? `<label>Carta (${f.recetas.length}) · cantidad por porción</label>
+      <div style="max-height:200px;overflow:auto">${filasFicha(f.recetas, x.unidad)}</div>`
+    : `<div class="alert alert-info" style="font-size:13px">${ic('clipboard-list',14)} ${esc(f.nota || SIN_RECETA_CORR)}</div>`;
+  const ev = eventos.length
+    ? `<details id="corr-m-eventos" style="margin-top:8px">
+      <summary style="cursor:pointer;font-weight:700">${tituloEventos(f)} (${eventos.length}) · ver</summary>
+      <div style="color:#888;margin:4px 0">Cantidad por evento</div>
+      <div style="max-height:200px;overflow:auto">${filasFicha(eventos, x.unidad)}</div>
+    </details>`
+    : '';
+  return `<div class="form-group" style="font-size:13px">${carta}${otras}${ev}</div>`;
+}
+
+function cerrarModalCorr() {
+  document.getElementById('modal-corr').classList.remove('active');
+  _corrRenglon = null;
+}
+
+function presentacionesCorr(cod) {
+  const uni = _templateItemsByCod[cod]?.uni || _corrRenglon?.unidad || '';
+  return [{ nombre: uni || 'Unidad', factor: 1 }, ...getPresOptions(cod).filter(p => Number(p.factor) > 0 && Number(p.factor) !== 1)];
+}
+
+function pintarCamposCorr(previa = _ronda?.respuestas?.[_corrRenglon?.id]) {
+  const x = _corrRenglon;
+  _corrFoto = null;
+  const causa = document.getElementById('corr-m-causa').value;
+  const causas = x.tipo === 'traspaso' ? CAUSAS_TRASPASO_CORR : CAUSAS_CORR;
+  const pide = causas.find(c => c.id === causa)?.pide || [];
+  const p = previa && previa.causa === causa ? previa : {};
+  const campo = (etq, html) => `<div class="form-group"><label>${etq}</label>${html}</div>`;
+  const numStyle = 'width:100%;padding:13px 14px;border:1px solid rgba(47,62,30,.16);border-radius:10px;font-size:16px;font-family:inherit';
+  let html = '';
+  if (pide.includes('articulo')) {
+    const items = Object.values(_templateItemsByCod).length ? Object.values(_templateItemsByCod) : (ZONAS || []).flatMap(z => z.items);
+    const opciones = [...new Map(items.filter(i => i.cod !== x.codigo).map(i => [i.cod, i])).values()]
+      .map(i => `<option value="${esc(i.cod)}">${esc(i.art)}</option>`).join('');
+    html += campo('Artículo correcto', `<input type="text" id="corr-m-articulo" list="corr-m-articulos" placeholder="Busca por nombre o código" value="${esc(p.otroCodigo || '')}"><datalist id="corr-m-articulos">${opciones}</datalist>`);
+  }
+  if (pide.includes('almacen')) {
+    const opciones = Object.entries(AREA_CONFIG)
+      .filter(([k, c]) => k !== ALMACEN && centroDe(k) === CENTRO && !c.retirado)
+      .map(([k, c]) => `<option value="${k}" ${(p.otroAlmacen || x.cruce?.almacen) === k ? 'selected' : ''}>${esc(c.titulo)}</option>`).join('');
+    html += campo(causa === 'se_fue' ? '¿A qué almacén?' : '¿De qué almacén?', `<select id="corr-m-almacen"><option value="" disabled ${p.otroAlmacen || x.cruce ? '' : 'selected'}>— Elige —</option>${opciones}</select>`);
+  }
+  if (pide.includes('cantidad')) {
+    const pres = presentacionesCorr(x.codigo);
+    const presSel = pres.map((o, i) => `<option value="${i}" ${p.presentacion && p.presentacion === o.nombre ? 'selected' : ''}>${esc(o.nombre)}${o.factor !== 1 ? ` (${fmtNum(Number(o.factor))} ${esc(x.unidad)})` : ''}</option>`).join('');
+    html += `<div class="row" style="margin-top:0">
+      ${campo(causa === 'reconte' ? 'Cantidad que contaste' : causa === 'otro_codigo' ? 'Cuánto pasa al otro código' : 'Cantidad', `<input type="number" id="corr-m-cantidad" inputmode="decimal" step="0.01" min="0" style="${numStyle}" value="${p.cantidad != null ? esc(p.cantidad) : ''}">`).replace('class="form-group"', 'class="form-group" style="flex:1"')}
+      ${campo('En', `<select id="corr-m-pres">${presSel}</select>`).replace('class="form-group"', 'class="form-group" style="flex:1"')}
+    </div>`;
+  }
+  if (pide.includes('receta')) {
+    // "La receta está mal": una receta de la ficha y cuánto lleva en realidad por porción. No cambia la toma:
+    // Pablo la revisa al cerrar.
+    // También vale para un evento ("en ese evento se fueron 10 L, no 7.5"): ahí la cantidad es por evento.
+    const carta = x.ficha?.recetas || [];
+    const eventos = x.ficha?.eventos || [];
+    const opcion = r => `<option value="${esc(r.producto)}" ${p.receta === r.producto ? 'selected' : ''}>${esc(r.nombre)} · hoy ${esc(cantReceta(r.porPorcion, x.unidad))}</option>`;
+    const opciones = eventos.length
+      ? `<optgroup label="Carta">${carta.map(opcion).join('')}</optgroup><optgroup label="${tituloEventos(x.ficha)}">${eventos.map(opcion).join('')}</optgroup>`
+      : carta.map(opcion).join('');
+    html += carta.length || eventos.length
+      ? campo('¿Qué receta?', `<select id="corr-m-receta" onchange="pintarLlevaCorr()"><option value="" disabled ${p.receta ? '' : 'selected'}>— Elige —</option>${opciones}</select>`)
+        + `<div class="form-group"><label id="corr-m-lleva-etq">${esc(etiquetaLleva(x, p.receta))}</label><input type="number" id="corr-m-lleva" inputmode="decimal" step="any" min="0" style="${numStyle}" value="${p.cantidad != null ? esc(p.cantidad) : ''}"></div>`
+      : `<div class="alert alert-info" style="font-size:13px">${esc(x.ficha?.nota || SIN_RECETA_CORR)}. Si debería estar en una, elige "Falta una receta".</div>`;
+  }
+  if (pide.includes('receta_nueva')) {
+    html += campo('¿Qué receta falta? (producto y cuánto lleva)', `<input type="text" id="corr-m-nota" maxlength="500" value="${esc(p.nota || '')}">`);
+  }
+  if (pide.includes('foto')) {
+    // El Worker decide si el renglón pide foto; la app sólo recibe la bandera.
+    html += campo(x.pideFoto ? 'Foto de lo que contaste (obligatoria)' : 'Foto (opcional)',
+      `<input type="file" id="corr-m-foto" accept="image/*" capture="environment" onchange="previewFotoCorr(this)" style="font-size:14px;padding:8px 0"><div id="corr-m-foto-preview" style="margin-top:8px"></div>`);
+  }
+  if (pide.includes('nota')) {
+    html += campo('Nota (opcional)', `<input type="text" id="corr-m-nota" maxlength="500" value="${esc(p.nota || '')}">`);
+  }
+  document.getElementById('corr-m-campos').innerHTML = html;
+}
+
+async function previewFotoCorr(inp) {
+  if (!inp.files[0]) return;
+  _corrFoto = await reducirFoto(inp.files[0]);
+  document.getElementById('corr-m-foto-preview').innerHTML = `<img src="${_corrFoto}" style="max-width:100%;border-radius:8px;margin-top:4px">`;
+}
+
+function idCorreccion() {
+  return 'c' + getDeviceId().replace(/[^A-Za-z0-9]/g, '').slice(0, 12) + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+async function guardarCorreccion() {
+  const x = _corrRenglon;
+  const err = msg => { const e = document.getElementById('corr-m-error'); e.textContent = msg; e.style.display = 'block'; };
+  if (!x) return;
+  const operario = document.getElementById('corr-operario').value.trim();
+  if (!operario) { err('Escribe tu nombre arriba de la lista.'); return; }
+  guardarOperarioCorr(operario);
+  const causa = document.getElementById('corr-m-causa').value;
+  if (!causa) { err('Elige qué pasó.'); return; }
+  const body = { appVersion: APP_VERSION, ronda: _ronda.ronda.id, renglon: x.id, almacen: ALMACEN,
+                 operario, deviceId: getDeviceId(), id: idCorreccion(), causa };
+  const val = id => document.getElementById(id)?.value?.trim() || '';
+  if (document.getElementById('corr-m-cantidad')) {
+    const q = parseFloat(val('corr-m-cantidad').replace(',', '.'));
+    if (!(q >= 0)) { err('Escribe la cantidad.'); return; }
+    const pres = presentacionesCorr(x.codigo)[Number(val('corr-m-pres')) || 0];
+    body.cantidad = q; body.factor = Number(pres.factor) || 1; body.presentacion = pres.nombre;
+  }
+  if (document.getElementById('corr-m-articulo')) {
+    const raw = val('corr-m-articulo');
+    const item = resolveTemplateItem(raw);
+    body.otroCodigo = item?.cod || raw;
+    if (!body.otroCodigo) { err('Elige el artículo correcto.'); return; }
+  }
+  if (document.getElementById('corr-m-almacen')) {
+    body.otroAlmacen = val('corr-m-almacen');
+    if (!body.otroAlmacen) { err('Elige el almacén.'); return; }
+  }
+  if (document.getElementById('corr-m-foto')) {
+    if (x.pideFoto && !_corrFoto) { err('Toma la foto de lo que contaste.'); return; }
+    if (_corrFoto) body.foto = _corrFoto;
+  }
+  if (causa === 'receta') {
+    if (!document.getElementById('corr-m-receta')) { err('Este artículo no está en ninguna receta: elige "Falta una receta".'); return; }
+    body.receta = val('corr-m-receta');
+    if (!body.receta) { err('Elige la receta.'); return; }
+    const q = parseFloat(val('corr-m-lleva').replace(',', '.'));
+    if (!(q >= 0)) { err('Escribe cuánto lleva en realidad.'); return; }
+    const un = unidadLleva(x, body.receta);
+    body.cantidad = q; body.factor = un.factor; body.presentacion = un.nombre;
+  }
+  if (document.getElementById('corr-m-nota')) body.nota = val('corr-m-nota');
+  if (causa === 'falta_receta' && !body.nota) { err('Escribe qué receta falta.'); return; }
+  const btn = document.getElementById('corr-m-guardar');
+  btn.disabled = true;
+  try {
+    const r = await fetch(WORKER_URL + '/inv/correccion', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 426) { mostrarBannerUpdate(); err('Actualiza la app para guardar.'); return; }
+    if (r.status === 409) { _ronda.ronda.vencida = true; cerrarModalCorr(); pintarPlazo(); pintarListaCorr(); return; }
+    if (!r.ok || !d.ok) { err(d.error || 'No se pudo guardar. Inténtalo de nuevo.'); return; }
+    // Sólo "Registrado": la app no sabe ni dice si el reconteo ya cuadra.
+    _ronda.respuestas[x.id] = { causa, cantidad: body.cantidad ?? null, presentacion: body.presentacion || null,
+      otroCodigo: body.otroCodigo || null, otroAlmacen: body.otroAlmacen || null, receta: body.receta || null, nota: body.nota || null, conFoto: !!body.foto, operario };
+    cerrarModalCorr();
+    pintarListaCorr();
+    mostrarRegistrado();
+  } catch (e) {
+    err('Sin conexión: no se guardó. Inténtalo de nuevo.');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function mostrarRegistrado() {
+  const t = document.createElement('div');
+  t.textContent = 'Registrado';
+  t.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#166534;color:#fff;font:700 14px system-ui;padding:10px 18px;border-radius:999px;z-index:300';
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 1800);
+}
 
 document.getElementById('inp-fecha').value = fechaOperativaCDMX();
 go('welcome');
