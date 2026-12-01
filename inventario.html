@@ -344,6 +344,25 @@ const OPERATING_TIME_ZONE = 'America/Mexico_City';
 // La fecha que identifica una toma es la fecha operativa de CDMX, no la UTC del
 // dispositivo. Con toISOString(), después de las 18:00 en CDMX la app proponía
 // el día siguiente y podía fragmentar una toma entre dos fechas.
+// Días entre la fecha de una toma y hoy (hora de operación). 0 = hoy, 1 = ayer.
+// Un conteo puede cruzar la medianoche, así que el día contiguo es normal; de dos
+// días en adelante la toma guardada en el teléfono es de OTRO conteo (29-nov-2026:
+// CAVA se contó sobre la toma del 22 y no apareció como toma nueva).
+function diasDeLaToma(fecha, hoy = fechaOperativaCDMX()) {
+  const d = (Date.parse(hoy + 'T00:00:00Z') - Date.parse(String(fecha) + 'T00:00:00Z')) / 86400000;
+  return Number.isFinite(d) ? Math.round(d) : 0;
+}
+function fechaLarga(fecha) {
+  const d = new Date(String(fecha) + 'T12:00:00Z');
+  return isNaN(d) ? String(fecha) : d.toLocaleDateString('es-MX', { weekday:'long', day:'numeric', month:'long', timeZone:'UTC' });
+}
+// Seguir capturando en una toma vieja pide decirlo dos veces.
+function continuarTomaVieja() {
+  const dias = diasDeLaToma(S.fecha);
+  if (!confirm(`Esta toma es del ${fechaLarga(S.fecha)}, de hace ${dias} días.\n\nLo que captures se guardará en ESA toma, no en una de hoy.\n\n¿Seguir en la toma vieja?`)) return;
+  go('overview');
+}
+
 function fechaOperativaCDMX(date = new Date()) {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: OPERATING_TIME_ZONE,
@@ -1164,6 +1183,17 @@ function renderAreaWelcome() {
     const done    = new Set((S.completedZones||[]).map(k => baseZone(k))).size;
     const warnHash = T.templateHash && S.templateHash && T.templateHash !== S.templateHash
       ? `<div class="alert alert-warn" style="margin-top:8px"><div class="alert-title">${ic('triangle-alert',15)} La plantilla cambió desde que inició esta toma</div>Los factores de conversión pueden haber cambiado.</div>` : '';
+    const diasToma = diasDeLaToma(S.fecha);
+    if (diasToma >= 2) {
+      // Toma de otro conteo: lo grande es empezar la de hoy; seguir en la vieja queda chico y pide confirmar.
+      html += `<div class="card" id="toma-vieja" style="border-left:4px solid #dc2626">
+        <div class="alert alert-warn" style="margin-bottom:8px"><div class="alert-title">${ic('triangle-alert',15)} Esta toma no es de hoy</div>Es del ${esc(fechaLarga(S.fecha))}, de hace ${diasToma} días. Si vas a contar hoy, empieza una toma nueva.</div>
+        <div style="font-size:13px;color:#888">${esc(S.operario)} · ${done}/${ZONAS.length} zonas · ${counted} artículos contados</div>
+        ${warnHash}
+        <button class="btn btn-primary" style="margin-top:10px" onclick="confirmNewSession()">Empezar la toma de hoy →</button>
+        <button class="btn btn-gray btn-sm" style="margin-top:8px" onclick="continuarTomaVieja()">Seguir en la toma del ${esc(S.fecha)}</button>
+      </div>`;
+    } else {
     html += `<div class="card" style="border-left:4px solid ${CFG.color}">
       <div style="font-weight:700;margin-bottom:2px">Toma del ${S.fecha}</div>
       <div style="font-size:13px;color:#888">${S.operario} · ${done}/${ZONAS.length} zonas · ${counted} artículos contados</div>
@@ -1172,6 +1202,7 @@ function renderAreaWelcome() {
         <button class="btn btn-primary" style="flex:2" onclick="go('overview')">Continuar →</button>
         <button class="btn btn-gray btn-sm" style="flex:1" onclick="confirmNewSession()">Nueva</button>
       </div></div>`;
+    }
   } else {
     html += avisoTomasDelAlmacen() +
       `<button class="btn btn-primary" onclick="go('session')">Iniciar nueva toma →</button>`;
@@ -1209,7 +1240,13 @@ function avisoTomasDelAlmacen() {
 }
 
 async function confirmNewSession() {
-  if (!confirm('¿Iniciar nueva toma? Se perderán los conteos actuales.')) return;
+  // Con una toma vieja el aviso de "se perderán los conteos" empujaba a seguir en ella: lo ya
+  // sincronizado de esa toma se queda en el servidor; este teléfono sólo deja de escribirle.
+  const vieja = S && S.fecha && diasDeLaToma(S.fecha) >= 2;
+  const pregunta = vieja
+    ? `¿Empezar la toma de hoy?\n\nLa del ${fechaLarga(S.fecha)} se queda guardada en el servidor como está; este teléfono deja de escribir en ella.`
+    : '¿Iniciar nueva toma? Se perderán los conteos actuales.';
+  if (!confirm(pregunta)) return;
   S = null; lsDel('s');
   // La sesión vieja pudo renderizarse desde su snapshot: re-resolver zonas actuales
   ZONAS = await resolveZonas();
@@ -1846,9 +1883,12 @@ function renderOverview() {
   document.getElementById('ov-title').textContent = 'Toma · ' + S.fecha;
   document.getElementById('ov-meta').textContent  = S.operario + ' · ' + CFG.titulo;
   document.getElementById('ov-hdr').style.background = CFG.color;
-  document.getElementById('ov-feedback').innerHTML = _lastZoneClosedMsg
+  const _diasOv = diasDeLaToma(S.fecha);
+  document.getElementById('ov-feedback').innerHTML =
+    (_diasOv >= 2 ? `<div class="alert alert-warn" id="ov-toma-vieja"><div class="alert-title">${ic('triangle-alert',15)} Estás en una toma de hace ${_diasOv} días</div>Es del ${esc(fechaLarga(S.fecha))}. Si este conteo es de hoy, regresa y empieza una toma nueva.</div>` : '') +
+    (_lastZoneClosedMsg
     ? `<div class="zone-done-banner"><strong>Zona cerrada</strong>${esc(_lastZoneClosedMsg)}</div>`
-    : '';
+    : '');
 
   // Advertencia de plantilla cambiada
   const ov_warn = document.getElementById('ov-warn');
